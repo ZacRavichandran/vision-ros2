@@ -40,6 +40,8 @@ class CameraChannelConfig:
     camera_to_body_rotation: List[float]
     # Set when the camera is on another robot than the node's (one detector shared by a fleet).
     odom_sub_topic: str = ""
+    # Set to give that robot its own tracks, on its own topic, from only its cameras (decentralized teams).
+    owner: str = ""
 
 
 class CameraChannel:
@@ -144,10 +146,15 @@ class DetectionComponenet:
         self._marker_count = 0
         self._total_track_count = 0
 
-        self._tracker = Tracker(
-            distance_threshold=self._data_config.track_distance_thresh,
-            n_track_thresh=self._data_config.tracker_n_dets,
-        )
+        # One tracker per robot that owns tracks ("" is this node's); ids stay unique across them.
+        self._trackers = {
+            owner: Tracker(
+                distance_threshold=self._data_config.track_distance_thresh,
+                n_track_thresh=self._data_config.tracker_n_dets,
+            )
+            for owner in {"", *(ch.config.owner for ch in self._channels)}
+        }
+        self._next_track_idx = 0
 
         # if self._data_config.camera_transform == "spot_camera":
         #     self._camera_to_body_rot = self._data_config.spot_camera_rot
@@ -192,9 +199,15 @@ class DetectionComponenet:
         self._detection_pub = self._parent_node.create_publisher(
             Detection, f"~/{self._data_config.detection_topic}", qos_profile
         )
-        self._track_pub = self._parent_node.create_publisher(
-            Track, f"~/{self._data_config.track_topic}", qos_profile
-        )
+        self._track_pubs = {
+            owner: self._parent_node.create_publisher(
+                Track,
+                f"/{owner}/detector_node/{self._data_config.track_topic}" if owner
+                else f"~/{self._data_config.track_topic}",
+                qos_profile,
+            )
+            for owner in self._trackers
+        }
         self._track_viz_pub = self._parent_node.create_publisher(
             Marker, f"~/{self._data_config.track_viz_topic}", qos_profile
         )
@@ -285,8 +298,7 @@ class DetectionComponenet:
             if not channel._img_queue.empty():
                 img_snapshot = channel._img_queue.get(block=True)
                 self.detect(img_snapshot, channel)
-        tracks = self._tracker.get_tracks()
-        self._pub_tracks(tracks)
+        self._pub_tracks()
 
     # def _process_queue(self) -> None:
     #     """Read from image queue and run detection.
@@ -426,30 +438,34 @@ class DetectionComponenet:
         if self._marker_count > self._data_config.detection_max_marker_count:
             self._marker_count = 0
 
-    def _pub_tracks(self, tracks: List[Hypothesis]) -> None:
+    def _pub_tracks(self) -> None:
         # delete all previous tracks
         delete_all_marker = Marker()
         delete_all_marker.action = Marker.DELETEALL
         self._track_viz_pub.publish(delete_all_marker)
         self._total_track_count = 0
 
-        for track in tracks:
-            track_msg, text_marker = create_marker_msg(
-                id=self._total_track_count,
-                header=header_from_track(track),
-                position=track.pose,
-                color=ColorRGBA(r=1.0, g=0.75, b=0.0, a=1.0),
-                class_name=track.label,
-                publish_text=True,
-                scale=1.0,
-            )
-            self._track_viz_pub.publish(track_msg)
-            self._track_viz_pub.publish(text_marker)
-            self._total_track_count += 2
+        for owner, tracker in self._trackers.items():
+            for track in tracker.get_tracks():
+                self._pub_track(track, self._track_pubs[owner])
 
-            if track.is_published is False:
-                self._track_pub.publish(to_track_msg(track))
-                track.is_published = True
+    def _pub_track(self, track: Hypothesis, track_pub) -> None:
+        track_msg, text_marker = create_marker_msg(
+            id=self._total_track_count,
+            header=header_from_track(track),
+            position=track.pose,
+            color=ColorRGBA(r=1.0, g=0.75, b=0.0, a=1.0),
+            class_name=track.label,
+            publish_text=True,
+            scale=1.0,
+        )
+        self._track_viz_pub.publish(track_msg)
+        self._track_viz_pub.publish(text_marker)
+        self._total_track_count += 2
+
+        if track.is_published is False:
+            track_pub.publish(to_track_msg(track))
+            track.is_published = True
 
     def _publish_detection_msg(
         self,
@@ -733,7 +749,9 @@ class DetectionComponenet:
 
             msg_stamp = img_msg.header.stamp
 
-            self._tracker.add_detection(
+            tracker = self._trackers[channel.config.owner]
+            tracker.hypothesis_idx = self._next_track_idx
+            tracker.add_detection(
                 time=msg_stamp.sec + msg_stamp.nanosec / 1e9,
                 class_id=self._get_class_id_from_label(label),
                 score=conf,
@@ -742,6 +760,7 @@ class DetectionComponenet:
                 frame=self._data_config.target_frame,
                 extent=extent,
             )
+            self._next_track_idx = tracker.hypothesis_idx
 
             self._publish_detection_msg(
                 pose=(x, y, z),
