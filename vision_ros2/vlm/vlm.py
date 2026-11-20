@@ -329,6 +329,7 @@ class Claude:
 
     def argv(self) -> list:
         return ["claude", "-p", "--model", self.model_id, "--effort", self.effort, "--tools", "",
+                "--strict-mcp-config",  # else every call carries the login's claude.ai connectors: ~190k tokens
                 "--no-session-persistence", "--input-format", "stream-json",
                 "--output-format", "stream-json", "--verbose", "--system-prompt", self.SYSTEM]
 
