@@ -276,7 +276,8 @@ class Qwen25VL:
         transferred = time.monotonic()
         if self.profile:
             print(f'VLM_PROFILE generation_start threads={torch.get_num_threads()} preprocessing_s={prepared-started:.3f} grid={inputs["image_grid_thw"].tolist()}', flush=True)
-        token_limit = 8 if raw_prompt.startswith('CLUE_DIRECTION_V1\n') else 200
+        token_limit = (8 if raw_prompt.startswith('CLUE_DIRECTION_V1\n') else
+                       384 if raw_prompt.startswith('MISSION_VERIFICATION_') else 200)
         output = self.model.generate(**inputs, max_new_tokens=token_limit, do_sample=False, num_beams=1, use_cache=True, **options)
         if self.profile:
             synchronize(self.device)

@@ -1,0 +1,2 @@
+# Matches the tested Jackal deployment environment; model weights are installed separately.
+ultralytics==8.4.112

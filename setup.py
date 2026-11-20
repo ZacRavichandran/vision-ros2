@@ -13,6 +13,7 @@ setup(
         ("share/" + package_name, ["package.xml"]),
         ("share/" + package_name + "/weights", glob("weights/*")),
         ("share/" + package_name + "/launch", glob("launch/*.py")),
+        ("share/" + package_name + "/config", glob("config/*.yaml")),
         ("share/" + package_name + "/resource", glob("resource/*.py")),
     ],
     install_requires=["setuptools", "rclpy"],
@@ -25,6 +26,7 @@ setup(
     scripts=["scripts/vlm_node"],
     entry_points={
         "console_scripts": [
+            "vehicle_instance_node = vision_ros2.vehicle_instance_node:main",
             "grounding_dino_node = vision_ros2.grounding_dino_node:main",
         ],
     },

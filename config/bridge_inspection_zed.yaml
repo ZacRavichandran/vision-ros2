@@ -1,0 +1,10 @@
+# Topics verified in the 20261104-151627 recording. Check the live Jackal topics.
+# Merge with the existing VLM model/device configuration when launching ONE VLM node.
+/**:
+  ros__parameters:
+    names_of_robots: [warty]
+    vlm_color_sub_topic: /zed/zed_node/rgb/image_rect_color
+    inspection_depth_topic: /zed/zed_node/depth/depth_registered
+    inspection_camera_info_topic: /zed/zed_node/depth/camera_info
+    instance_weights: /home/dcist/data/models/yolo11n-seg.pt
+    instance_device: cpu

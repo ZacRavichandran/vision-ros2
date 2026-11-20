@@ -19,7 +19,11 @@ def test_rgb_and_calibration_callbacks_are_inspectable():
 
     parent.create_subscription.side_effect = subscribe
     book = RobotBookKeeper(parent, 0, 'warty')
-    assert len(callbacks) == 2
+    assert len(callbacks) == 3
     info = object()
     callbacks[1](info)
     assert book._camera_info is info
+
+    depth = object()
+    callbacks[0](depth)
+    assert book._latest_depth is depth
