@@ -5,11 +5,74 @@ Whole-object segmented verification retains its existing path.
 """
 import math
 import numpy as np
-from vision_ros2.candidate_grounding import candidate_surface_support
+from vision_ros2.candidate_grounding import candidate_surface_support, depth_components
 from vision_ros2.text_evidence import localized_candidate
 
 
 CROPPED_PART_MIN_PIXELS = 400
+
+# Amendment 54 (user 2026-12-01: "sometimes it can be seen from the image but the map
+# outline doesn't match up"). See _model_box_component.
+MODEL_BOX_MIN_SEED_SHARE = .2
+MODEL_BOX_MIN_PIXELS = 300
+MODEL_BOX_MIN_BOX_FRACTION = .05
+
+
+def _model_box_component(answer, seed, depth, k, origin, measured, candidate_kind):
+    """Visible-part contract only: ground a verified object on its own measured surface.
+
+    The mapped candidate (seed) can mix the object with a neighbour (flooded-jackal-v2-21:
+    one outline covered a boat and the tree beside it), and a hull seen at range breaks
+    into several depth pieces. The seed's surface then neither dominates the model's box
+    nor stays unambiguous, and the existing checks reject a correctly identified object.
+
+    Accept instead when ALL hold: an object (not free-surface) candidate; the model
+    reports one identifiable whole object with supported identity (checked by the
+    caller); >=90% of the seed lies inside the model's box; among the depth-continuous
+    surfaces in that box, one holds >=20% (and >=24 px) of the in-box seed, and the
+    largest such surface has >=300 px and fills >=5% of the box. That surface is the
+    measured visible part; its median point is the reported location.
+
+    Offline check on 376 stored captures (68 runs): 26 newly grounded object views,
+    all on a scene boat or ship; the one free-surface case is excluded by kind.
+    """
+    if (candidate_kind != 'object' or answer.get('localization_kind') != 'whole_object'
+            or measured.get('reason') != 'candidate_localization_mismatch'):
+        return measured, None
+    seed = np.asarray(seed, dtype=bool); depth = np.asarray(depth, dtype=float)
+    if localized_candidate(answer, seed, 0.).get('support_coverage', 0.) < .9:
+        return measured, None
+    h, w = seed.shape; x0, y0, x1, y1 = answer['target_bbox']
+    box = np.zeros_like(seed)
+    box[math.floor(y0*h):math.ceil(y1*h), math.floor(x0*w):math.ceil(x1*w)] = True
+    allowed = box & np.isfinite(depth) & (depth > 0)
+    if allowed.sum() < 24:
+        return measured, None
+    rr, cc, labels = depth_components(allowed, depth, k, origin)
+    in_seed = seed[rr, cc]; seed_pixels = int(in_seed.sum())
+    if seed_pixels < 24:
+        return measured, None
+    seed_counts = np.bincount(labels[in_seed], minlength=int(labels.max())+1)
+    sizes = np.bincount(labels, minlength=int(labels.max())+1)
+    eligible = np.flatnonzero((seed_counts >= 24) & (seed_counts >= MODEL_BOX_MIN_SEED_SHARE*seed_pixels))
+    if not len(eligible):
+        return measured, None
+    winner = int(eligible[np.argmax(sizes[eligible])])
+    pixels = int(sizes[winner])
+    if pixels < MODEL_BOX_MIN_PIXELS or pixels < MODEL_BOX_MIN_BOX_FRACTION*box.sum():
+        return measured, None
+    component = np.zeros_like(seed); component[rr[labels == winner], cc[labels == winner]] = True
+    # Same guard as the cropped-part exception: a foreground patch cannot borrow the
+    # identity of a farther boxed object (its depth lies outside the box's bulk).
+    p25, p75 = np.percentile(depth[allowed], [25, 75])
+    median = float(np.median(depth[component]))
+    if not p25-1. <= median <= p75+1.:
+        return measured, None
+    return dict(measured, supported=True, reason='supported', fill_exception='model_box_component',
+                model_box_component=dict(surface_pixels=pixels, box_fraction=float(pixels/box.sum()),
+                    seed_pixels_in_box=seed_pixels, seed_pixels_on_surface=int(seed_counts[winner]),
+                    surfaces_holding_seed=int((seed_counts > 0).sum()), surface_median_depth_m=median,
+                    box_depth_p25_p75_m=[float(p25), float(p75)])), component
 
 
 def _cropped_visible_part(answer, seed, depth, k, origin, measured):
@@ -52,7 +115,8 @@ def _cropped_visible_part(answer, seed, depth, k, origin, measured):
 
 
 def localize_visible_part(answer, seed, depth, k, world_rotation, world_translation, *,
-                          crop_origin=(0,0), world_frame='', image_stamp_ns=0, depth_stamp_ns=0):
+                          crop_origin=(0,0), world_frame='', image_stamp_ns=0, depth_stamp_ns=0,
+                          candidate_kind=None):
     """Ground the actually visible identity-bearing part, never hidden extent.
 
     Called only for the explicit visible-part contract. Keep the ordinary
@@ -85,22 +149,29 @@ def localize_visible_part(answer, seed, depth, k, world_rotation, world_translat
         localized=contextual_localization(answer,seed,depth,k,crop_origin)
         if not localized.get('supported'):
             localized=_cropped_visible_part(answer,seed,depth,k,crop_origin,localized)
+        model_box=None
+        if not localized.get('supported'):
+            localized,model_box=_model_box_component(answer,seed,depth,k,crop_origin,localized,candidate_kind)
         if not localized.get('supported'):
             return localized
-        surface,diagnostic=candidate_surface_support(answer,seed,depth,k,crop_origin,allow_sparse_seed=True)
-        if diagnostic.get('supported') is not True:
-            return fail('visible_part_surface_unresolved')
-        h,w=seed.shape;x0,y0,x1,y1=answer['target_bbox'];box=np.zeros_like(seed)
-        box[math.floor(y0*h):math.ceil(y1*h),math.floor(x0*w):math.ceil(x1*w)]=True
-        selected=surface&box&np.isfinite(depth)&(depth>0)
-        whole_object_exception = (localized.get('fill_exception') == 'spanning_surface_whole_object'
-            and answer.get('feature_visibility') == 'fully_visible'
-            and answer.get('localization_kind') == 'whole_object')
-        cropped_exception = (localized.get('fill_exception') == 'cropped_visible_part'
-            and selected.sum() >= CROPPED_PART_MIN_PIXELS)
-        if selected.sum()<24 or (selected.sum()/max(1,box.sum())<.5
-                                 and not (whole_object_exception or cropped_exception)):
-            return fail('visible_part_surface_not_dominant')
+        if model_box is not None:
+            # Amendment 54: the model-box surface is already inside the box with valid depth.
+            selected=model_box
+        else:
+            surface,diagnostic=candidate_surface_support(answer,seed,depth,k,crop_origin,allow_sparse_seed=True)
+            if diagnostic.get('supported') is not True:
+                return fail('visible_part_surface_unresolved')
+            h,w=seed.shape;x0,y0,x1,y1=answer['target_bbox'];box=np.zeros_like(seed)
+            box[math.floor(y0*h):math.ceil(y1*h),math.floor(x0*w):math.ceil(x1*w)]=True
+            selected=surface&box&np.isfinite(depth)&(depth>0)
+            whole_object_exception = (localized.get('fill_exception') == 'spanning_surface_whole_object'
+                and answer.get('feature_visibility') == 'fully_visible'
+                and answer.get('localization_kind') == 'whole_object')
+            cropped_exception = (localized.get('fill_exception') == 'cropped_visible_part'
+                and selected.sum() >= CROPPED_PART_MIN_PIXELS)
+            if selected.sum()<24 or (selected.sum()/max(1,box.sum())<.5
+                                     and not (whole_object_exception or cropped_exception)):
+                return fail('visible_part_surface_not_dominant')
         yy,xx=np.nonzero(selected);z=depth[yy,xx]
         pts=np.column_stack(((xx+crop_origin[0]-k[0,2])*z/k[0,0],
             (yy+crop_origin[1]-k[1,2])*z/k[1,1],z));xyz=np.median(pts@R.T+t,axis=0).tolist()

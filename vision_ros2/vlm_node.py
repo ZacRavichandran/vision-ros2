@@ -475,7 +475,8 @@ class VLMInferNode(Node):
                                 grounding['candidate_localization'] = localize_visible_part(answer, candidate_mask,
                                     measured_depth[top:bottom,left:right], info.k, rotation, translation,
                                     crop_origin=(left,top), world_frame=spec['frame_id'],
-                                    image_stamp_ns=frame[1], depth_stamp_ns=depth_ns)
+                                    image_stamp_ns=frame[1], depth_stamp_ns=depth_ns,
+                                    candidate_kind=spec.get('candidate_kind', 'object'))
                             elif (grounding.get('crop_quality',{}).get('uses_scene_context')
                                     and grounding.get('depth_association') == 'map_support_not_instance_identity'):
                                 from vision_ros2.text_evidence import contextual_localization
@@ -533,6 +534,8 @@ class VLMInferNode(Node):
                             depth_stamp_ns=depth_ns, model_answer=model_view)
                         if hint is not None:
                             grounding['centering_observation'] = hint
+                        from vision_ros2.decision_reason import decision_summary
+                        answer['decision'] = decision_summary(answer, model_view, grounding)
                         answer['grounding'] = grounding
                         parsed = json.dumps(answer)
                     except (TypeError, ValueError):

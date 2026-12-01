@@ -126,6 +126,40 @@ def grounded_crop(image, depth, k, rotation, translation, spec, min_pixels=24, r
     return (*result, crop_mask) if return_mask else result
 
 
+def depth_components(allowed, depth, k, crop_origin=(0, 0)):
+    """Label depth-continuous surfaces among ``allowed`` pixels.
+
+    Two 4-neighbours join when their back-projected points are within a 5 cm
+    noise allowance plus two projected pixel pitches, capped at 15 cm. This is
+    observation association, never navigation clearance. Depth holes are never
+    filled. Returns the allowed pixel rows, columns and one label per pixel.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    allowed = np.asarray(allowed, dtype=bool)
+    depth = np.asarray(depth, dtype=float)
+    h, w = allowed.shape
+    rr, cc = np.nonzero(allowed)
+    index = np.full(allowed.shape, -1, dtype=np.int32)
+    index[rr, cc] = np.arange(len(rr))
+    z = depth[rr, cc]
+    points = np.column_stack(((cc+crop_origin[0]-k[0,2])*z/k[0,0],
+                              (rr+crop_origin[1]-k[1,2])*z/k[1,1], z))
+    sources, targets = [], []
+    for dy, dx in ((0, 1), (1, 0)):
+        valid = (rr+dy < h) & (cc+dx < w)
+        a = np.flatnonzero(valid)
+        b = index[rr[valid]+dy, cc[valid]+dx]
+        valid = b >= 0; a, b = a[valid], b[valid]
+        allowance = np.minimum(.15, .05+2*np.minimum(z[a], z[b])/min(k[0,0], k[1,1]))
+        continuous = np.linalg.norm(points[a]-points[b], axis=1) <= allowance
+        sources.append(a[continuous]); targets.append(b[continuous])
+    a, b = np.concatenate(sources), np.concatenate(targets)
+    adjacency = coo_matrix((np.ones(len(a), dtype=bool), (a, b)), shape=(len(rr), len(rr))).tocsr()
+    _, labels = connected_components(adjacency, directed=False)
+    return rr, cc, labels
+
+
 def candidate_surface_support(answer, seed_mask, depth, k, crop_origin=(0, 0), *, allow_sparse_seed=False,
                               allow_contradicted_identity=False):
     """Measured depth continuity inside an already associated visual object.
@@ -136,8 +170,6 @@ def candidate_surface_support(answer, seed_mask, depth, k, crop_origin=(0, 0), *
     Segmented instances retain their original instance masks instead.
     """
     from .text_evidence import localized_candidate
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
     import math
     seed = np.asarray(seed_mask, dtype=bool)
     empty = np.zeros_like(seed)
@@ -171,25 +203,7 @@ def candidate_surface_support(answer, seed_mask, depth, k, crop_origin=(0, 0), *
     rr, cc = np.nonzero(allowed)
     if len(rr) < 24:
         return empty, dict(diagnostic, reason='surface_depth_missing')
-    index = np.full(seed.shape, -1, dtype=np.int32)
-    index[rr, cc] = np.arange(len(rr))
-    z = depth[rr, cc]
-    points = np.column_stack(((cc+crop_origin[0]-k[0,2])*z/k[0,0],
-                              (rr+crop_origin[1]-k[1,2])*z/k[1,1], z))
-    sources, targets = [], []
-    for dy, dx in ((0, 1), (1, 0)):
-        valid = (rr+dy < h) & (cc+dx < w)
-        a = np.flatnonzero(valid)
-        b = index[rr[valid]+dy, cc[valid]+dx]
-        valid = b >= 0; a, b = a[valid], b[valid]
-        # 5 cm depth/noise allowance plus two projected pixel pitches, capped
-        # at 15 cm. This is observation association, never navigation clearance.
-        allowance = np.minimum(.15, .05+2*np.minimum(z[a], z[b])/min(k[0,0], k[1,1]))
-        continuous = np.linalg.norm(points[a]-points[b], axis=1) <= allowance
-        sources.append(a[continuous]); targets.append(b[continuous])
-    a, b = np.concatenate(sources), np.concatenate(targets)
-    adjacency = coo_matrix((np.ones(len(a), dtype=bool), (a, b)), shape=(len(rr), len(rr))).tocsr()
-    _, labels = connected_components(adjacency, directed=False)
+    rr, cc, labels = depth_components(allowed, depth, k, crop_origin)
     counts = np.bincount(labels[seed[rr, cc]], minlength=int(labels.max())+1)
     winner = int(counts.argmax())
     share = float(counts[winner]/max(1, counts.sum()))
